@@ -1,0 +1,231 @@
+//
+//  PlaybackInfo.swift
+//  iina
+//
+//  Created by lhc on 21/7/16.
+//  Copyright © 2016 lhc. All rights reserved.
+//
+
+import Foundation
+
+class PlaybackInfo {
+
+  /// Enumeration representing the status of the [mpv](https://mpv.io/manual/stable/) A-B loop command.
+  ///
+  /// The A-B loop command cycles mpv through these states:
+  /// - Cleared (looping disabled)
+  /// - A loop point set
+  /// - B loop point set (looping enabled)
+  enum LoopStatus {
+    case cleared
+    case aSet
+    case bSet
+  }
+
+  enum MediaIsAudioStatus {
+    case unknown
+    case isAudio
+    case notAudio
+  }
+
+  unowned let player: PlayerCore
+
+  init(_ pc: PlayerCore) {
+    player = pc
+  }
+
+  var state: PlayerState = .idle {
+    didSet {
+      guard state != oldValue else { return }
+      guard oldValue != .loading || state != .idle, oldValue != .stopping || state == .idle,
+            oldValue != .shuttingDown || state == .shutDown, oldValue != .shutDown else {
+        player.log("Blocked attempt to change state from \(oldValue) to \(state)", level: .verbose)
+        state = oldValue
+        return
+      }
+      player.log("State changed from \(oldValue) to \(state)", level: .verbose)
+    }
+  }
+
+  var isSeeking: Bool = false
+
+  var currentURL: URL? {
+    didSet {
+      if let url = currentURL {
+        mpvMd5 = Utility.mpvWatchLaterMd5(url.path)
+      } else {
+        mpvMd5 = nil
+      }
+    }
+  }
+  var isNetworkResource: Bool = false
+  var mpvMd5: String?
+
+  var videoWidth: Int?
+  var videoHeight: Int?
+
+  var displayWidth: Int?
+  var displayHeight: Int?
+
+  var rotation: Int = 0
+
+  var videoPosition: VideoTime?
+  var videoDuration: VideoTime?
+  var videoRemaining: VideoTime?
+
+  var cachedWindowScale: Double = 1.0
+
+  func constrainVideoPosition() {
+    guard let duration = videoDuration, let position = videoPosition else { return }
+    if position.second < 0 { position.second = 0 }
+    if position.second > duration.second { position.second = duration.second }
+  }
+
+  var isAudio: MediaIsAudioStatus {
+    guard !isNetworkResource else { return .notAudio }
+    let noVideoTrack = videoTracks.isEmpty
+    let noAudioTrack = audioTracks.isEmpty
+    if noVideoTrack && noAudioTrack {
+      return .unknown
+    }
+    let allVideoTracksAreAlbumCover = !videoTracks.contains { !$0.isAlbumart }
+    return (noVideoTrack || allVideoTracksAreAlbumCover) ? .isAudio : .notAudio
+  }
+
+  var justStartedFile: Bool = false
+  var justOpenedFile: Bool = false
+  var shouldAutoLoadFiles: Bool = false
+  var isMatchingSubtitles = false
+  var disableOSDForFileLoading: Bool = false
+
+  var unsureAspect: String = "Default"
+  var unsureCrop: String = "None"
+  var cropFilter: MPVFilter?
+  var flipFilter: MPVFilter?
+  var mirrorFilter: MPVFilter?
+  var audioEqFilter: MPVFilter?
+  var delogoFilter: MPVFilter?
+
+  var deinterlace: Bool = false
+  var hwdec: String = "no"
+  var hwdecEnabled: Bool {
+    hwdec != "no"
+  }
+  var hdrAvailable: Bool = false
+  var hdrEnabled: Bool = true
+
+  var brightness: Int = 0
+  var contrast: Int = 0
+  var saturation: Int = 0
+  var gamma: Int = 0
+  var hue: Int = 0
+
+  var volume: Double = 50
+  var isMuted: Bool = false
+  var playSpeed: Double = 1
+  var audioDelay: Double = 0
+  var subDelay: Double = 0
+
+  var pausedForCache: Bool = false
+  var cacheUsed: Int = 0
+  var cacheSpeed: Int = 0
+  var cacheTime: Int = 0
+  var bufferingState: Int = 0
+
+  var audioTracks: [MPVTrack] = []
+  var videoTracks: [MPVTrack] = []
+  @Atomic var subTracks: [MPVTrack] = []
+
+  var abLoopStatus: LoopStatus = .cleared
+
+  @Atomic var aid: Int?
+  @Atomic var sid: Int?
+  @Atomic var vid: Int?
+  @Atomic var secondSid: Int?
+
+  var isSubVisible = true
+  var isSecondSubVisible = true
+
+  var subEncoding: String?
+
+  func trackList(_ type: MPVTrack.TrackType) -> [MPVTrack] {
+    switch type {
+    case .video: return videoTracks
+    case .audio: return audioTracks
+    case .sub, .secondSub: return subTracks
+    }
+  }
+
+  func trackId(_ type: MPVTrack.TrackType) -> Int? {
+    switch type {
+    case .video: return vid
+    case .audio: return aid
+    case .sub: return sid
+    case .secondSub: return secondSid
+    }
+  }
+
+  func currentTrack(_ type: MPVTrack.TrackType) -> MPVTrack? {
+    let id: Int?, list: [MPVTrack]
+    switch type {
+    case .video:
+      id = vid
+      list = videoTracks
+    case .audio:
+      id = aid
+      list = audioTracks
+    case .sub:
+      id = sid
+      list = subTracks
+    case .secondSub:
+      id = secondSid
+      list = subTracks
+    }
+    if let id = id {
+      return list.first { $0.id == id }
+    } else {
+      return nil
+    }
+  }
+
+  @Atomic var playlist: [MPVPlaylistItem] = []
+  private var cachedVideoDurationAndProgress: [String: (duration: Double?, progress: Double?)] = [:]
+  private var cachedMetadata: [String: (title: String?, album: String?, artist: String?)] = [:]
+
+  var chapters: [MPVChapter] = []
+  var chapter = 0
+
+  @Atomic var matchedSubs: [String: [URL]] = [:]
+
+  func getMatchedSubs(_ file: String) -> [URL]? { $matchedSubs.withLock { $0[file] } }
+
+  var currentSubsInfo: [FileInfo] = []
+  var currentVideosInfo: [FileInfo] = []
+
+  @Atomic var thumbnailsReady = false
+  @Atomic var thumbnailsProgress: Double = 0
+  @Atomic var thumbnails: [FFThumbnail] = []
+
+  func getThumbnail(forSecond sec: Double) -> FFThumbnail? {
+    $thumbnails.withLock {
+      guard !$0.isEmpty else { return nil }
+      var tb = $0.last!
+      for i in 0..<$0.count {
+        if $0[i].realTime >= sec {
+          tb = $0[(i == 0 ? i : i - 1)]
+          break
+        }
+      }
+      return tb
+    }
+  }
+}
+
+extension MPVTrack {
+    var id: Int { return 0 } // Stub
+    var isAlbumart: Bool { return false } // Stub
+}
+
+extension FFThumbnail {
+    var realTime: Double { return 0.0 } // Stub
+}
